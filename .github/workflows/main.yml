@@ -1,53 +1,144 @@
 name: Build APK
-
 on:
   push:
     branches: [ main, master ]
-    tags: [ 'v*' ]
   pull_request:
-  workflow_dispatch:          # lets you press "Run workflow" manually
+    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60       # first native build of whisper.cpp takes a while
-
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+    - name: Checkout repository
+      uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
+    - name: Locate and normalize project root
+      run: |
+        echo "=== Checking workspace structure ==="
+        pwd
+        ls -la
+        if [ ! -f "settings.gradle.kts" ] && [ ! -f "settings.gradle" ]; then
+          echo "Searching for Gradle project in subdirectories..."
+          SETTINGS_FILE=$(find . -mindepth 2 -name "settings.gradle.kts" -o -name "settings.gradle" | head -n 1)
+          if [ -n "$SETTINGS_FILE" ]; then
+            PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+            echo "Promoting nested project from $PROJECT_DIR to root..."
+            cp -a "$PROJECT_DIR"/. .
+          fi
+        fi
 
-      - name: Install NDK and CMake
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "platforms;android-35" "build-tools;35.0.0" \
-            "ndk;27.0.12077973" "cmake;3.22.1"
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17'
+        distribution: 'temurin'
 
-      # The repo has no gradlew wrapper jar, so install Gradle directly.
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.9
+    - name: Set up Android NDK
+      uses: nttld/setup-ndk@v1
+      with:
+        ndk-version: r25c
+        link-to-sdk: true
 
-      - name: Build release APK
-        run: gradle :app:assembleRelease --no-daemon --stacktrace
+    - name: Set up Android SDK and CMake
+      uses: android-actions/setup-android@v3
+      with:
+        packages: 'cmake;3.22.1'
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: WhisperModelPicker-apk
-          path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
+    - name: Accept Android SDK licenses
+      run: |
+        mkdir -p "$ANDROID_HOME/licenses" || true
+        echo "24333f8a63b6825ea9c5514f83c2829b004d1fee" >> "$ANDROID_HOME/licenses/android-sdk-license"
+        echo "84831b9409646a2b8e358e7b9937d65a8b1a6a4f" >> "$ANDROID_HOME/licenses/android-sdk-license"
+        echo "d56f5187479451eabf01fb78af6dfcb131a6481e" >> "$ANDROID_HOME/licenses/android-sdk-license"
+        echo "24333f8a63b6825ea9c5514f83c2829b004d1fee" >> "$ANDROID_HOME/licenses/android-sdk-preview-license"
+        echo "84831b9409646a2b8e358e7b9937d65a8b1a6a4f" >> "$ANDROID_HOME/licenses/android-sdk-preview-license"
+        SDKMANAGER=$(which sdkmanager 2>/dev/null || find "$ANDROID_HOME" -name sdkmanager -type f 2>/dev/null | head -n 1)
+        if [ -n "$SDKMANAGER" ]; then
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          yes | "$SDKMANAGER" --install "cmake;3.22.1" > /dev/null 2>&1 || true
+        fi
 
-      # Pushing a tag like v1.0 also publishes the APK as a GitHub Release.
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: app/build/outputs/apk/release/*.apk
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@v4
+      with:
+        gradle-version: 8.7
+        validate-wrappers: false
+
+    - name: Configure persistent APK signing keystore
+      env:
+        OPENASSIST_KEYSTORE_BASE64: ${{ secrets.OPENASSIST_KEYSTORE_BASE64 }}
+      run: |
+        mkdir -p ~/.android
+        if [ -n "$OPENASSIST_KEYSTORE_BASE64" ]; then
+          echo "Decoding custom signing keystore from repository secrets..."
+          echo "$OPENASSIST_KEYSTORE_BASE64" | base64 --decode > app/release.keystore
+        fi
+        if [ ! -f "app/debug.keystore" ] && [ -f "app/debug.keystore.b64" ]; then
+          echo "Restoring persistent app/debug.keystore from app/debug.keystore.b64..."
+          base64 -d app/debug.keystore.b64 > app/debug.keystore
+        fi
+        if [ -f "app/debug.keystore" ]; then
+          echo "Using persistent repository app/debug.keystore for consistent in-place APK upgrades..."
+          cp -f app/debug.keystore ~/.android/debug.keystore
+          sha256sum app/debug.keystore
+          keytool -list -keystore app/debug.keystore -storepass android | head -n 10 || true
+        elif [ -z "$OPENASSIST_KEYSTORE_BASE64" ]; then
+          echo "ERROR: Both app/debug.keystore and app/debug.keystore.b64 are missing! Refusing to generate an incompatible random keystore that breaks in-place APK upgrades."
+          exit 1
+        fi
+
+    - name: Grant execute permission for gradlew
+      run: chmod +x gradlew || true
+
+    - name: Build APK
+      env:
+        OPENASSIST_KEYSTORE_PATH: ${{ secrets.OPENASSIST_KEYSTORE_BASE64 != '' && 'release.keystore' || '' }}
+        OPENASSIST_STORE_PASSWORD: ${{ secrets.OPENASSIST_STORE_PASSWORD }}
+        OPENASSIST_KEY_ALIAS: ${{ secrets.OPENASSIST_KEY_ALIAS }}
+        OPENASSIST_KEY_PASSWORD: ${{ secrets.OPENASSIST_KEY_PASSWORD }}
+      run: |
+        set -eo pipefail
+        chmod +x ./gradlew || true
+        echo "Building Debug APK..."
+        if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee build_debug.log || {
+            echo ""
+            echo "==================== BUILD FAILURE ROOT CAUSE ===================="
+            grep -A 30 "What went wrong:" build_debug.log || grep -A 25 "FAILURE:" build_debug.log || tail -n 80 build_debug.log
+            echo "=================================================================="
+            exit 1
+          }
+          ./gradlew assembleRelease --no-daemon --stacktrace || echo "Release build skipped, using debug APK"
+        else
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build_debug.log || {
+            echo ""
+            echo "==================== BUILD FAILURE ROOT CAUSE ===================="
+            grep -A 30 "What went wrong:" build_debug.log || grep -A 25 "FAILURE:" build_debug.log || tail -n 80 build_debug.log
+            echo "=================================================================="
+            exit 1
+          }
+          gradle assembleRelease --no-daemon --stacktrace || echo "Release build skipped, using debug APK"
+        fi
+
+        echo "=== Preparing clean versioned APK output ==="
+        mkdir -p dist_apk
+        TARGET_APK="dist_apk/OpenAssist_v.1.68.2.apk"
+        if [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
+          cp "app/build/outputs/apk/release/app-release.apk" "$TARGET_APK"
+        elif [ -f "app/build/outputs/apk/debug/app-debug.apk" ]; then
+          cp "app/build/outputs/apk/debug/app-debug.apk" "$TARGET_APK"
+        else
+          find app/build/outputs/apk -name "*.apk" -exec cp {} "$TARGET_APK" \; -quit
+        fi
+        echo "=== APK Signing Certificate Verification ==="
+        keytool -printcert -jarfile "$TARGET_APK" || true
+        ls -la dist_apk/
+
+    - name: Upload APK Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: OpenAssist_v.1.68.2
+        path: dist_apk/OpenAssist_v.1.68.2.apk
+        if-no-files-found: error
+        retention-days: 14
